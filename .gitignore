@@ -1,9 +1,8 @@
 # macOS
 .DS_Store
-
-# Aider files and folders (except in example/)
+.idea/
+# Aider files and folders
 .aider*
-!example/.aider*
 
 # Image files
 *.jpg
@@ -11,3 +10,8 @@
 
 # CSV files
 *.csv
+
+# Allow these file types in example folder
+!example/*.jpg
+!example/*.png
+!example/*.csv
