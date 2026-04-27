@@ -1035,43 +1035,202 @@ def save_results(results, output_file='baby_log_results.csv', config=GRID_CONFIG
     print(f"✓ Saved raw grid data to {raw_file}")
 
 
+def add_markers_to_pdf(input_pdf_path, output_pdf_path=None, marker_size=60, margin=20):
+    """
+    Add ArUco markers to the corners of each page in a PDF.
+    
+    Markers are placed at the 4 corners:
+      0 = Top-Left, 1 = Top-Right, 2 = Bottom-Right, 3 = Bottom-Left
+    
+    Args:
+        input_pdf_path: Path to the input PDF file
+        output_pdf_path: Path for the output PDF (default: input_marked.pdf)
+        marker_size: Size of each marker in points (1 point = 1/72 inch)
+        margin: Margin from page edge in points
+    """
+    import io
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.utils import ImageReader
+    from PIL import Image
+
+    if output_pdf_path is None:
+        base = input_pdf_path.rsplit('.', 1)[0]
+        output_pdf_path = f"{base}_marked.pdf"
+
+    # Generate the 4 ArUco marker images in memory
+    aruco_dict = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+    marker_imgs = {}
+    for marker_id in range(4):
+        img = aruco.generateImageMarker(aruco_dict, marker_id, marker_size * 4)
+        # Convert grayscale to RGB PIL image
+        pil_img = Image.fromarray(img).convert('RGB')
+        buf = io.BytesIO()
+        pil_img.save(buf, format='PNG')
+        buf.seek(0)
+        marker_imgs[marker_id] = buf
+
+    reader = PdfReader(input_pdf_path)
+    writer = PdfWriter()
+
+    print(f"  Adding markers to {len(reader.pages)} page(s)...")
+
+    for page_num, page in enumerate(reader.pages):
+        page_width = float(page.mediabox.width)
+        page_height = float(page.mediabox.height)
+
+        # Create an overlay PDF page with markers using reportlab
+        overlay_buf = io.BytesIO()
+        c = canvas.Canvas(overlay_buf, pagesize=(page_width, page_height))
+
+        # Marker positions (x, y) in PDF points — origin is bottom-left in reportlab
+        # marker 0 = Top-Left, 1 = Top-Right, 2 = Bottom-Right, 3 = Bottom-Left
+        positions = {
+            0: (margin, page_height - margin - marker_size),           # Top-Left
+            1: (page_width - margin - marker_size, page_height - margin - marker_size),  # Top-Right
+            2: (page_width - margin - marker_size, margin),            # Bottom-Right
+            3: (margin, margin),                                        # Bottom-Left
+        }
+
+        for marker_id, (x, y) in positions.items():
+            marker_imgs[marker_id].seek(0)
+            img_reader = ImageReader(marker_imgs[marker_id])
+            c.drawImage(img_reader, x, y, width=marker_size, height=marker_size)
+
+        c.save()
+        overlay_buf.seek(0)
+
+        # Merge overlay onto the original page
+        overlay_reader = PdfReader(overlay_buf)
+        overlay_page = overlay_reader.pages[0]
+        page.merge_page(overlay_page)
+        writer.add_page(page)
+
+        print(f"  ✓ Page {page_num + 1}: {page_width:.0f}x{page_height:.0f} pts")
+
+    with open(output_pdf_path, 'wb') as f:
+        writer.write(f)
+
+    print(f"✓ Saved marked PDF to {output_pdf_path}")
+    return output_pdf_path
+
+
 # Main execution
 if __name__ == "__main__":
     import sys
 
     import argparse
     
-    parser = argparse.ArgumentParser(description='Baby Log OMR - Optical Mark Recognition')
-    parser.add_argument('command', nargs='?', default=None, 
-                        help='Command: "generate" to create markers, or image path to process')
+    parser = argparse.ArgumentParser(
+        description='Baby Log OMR - Optical Mark Recognition for handwritten baby tracking sheets.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+COMMANDS:
+  generate
+      Generate printable ArUco marker sheets (markers_sheet.png).
+      Print and cut out the 4 corner markers, then tape them to the
+      corners of your tracking sheet before photographing it.
+
+  stamp <file.pdf>
+      Add ArUco markers directly onto the corners of a PDF file.
+      Outputs a new PDF named <file>_marked.pdf.
+      Use this if you want to print a pre-marked sheet directly.
+
+      Options:
+        --marker-size   Size of each marker in PDF points (default: 60)
+                        72 points = 1 inch. Larger = easier to detect.
+        --pdf-margin    Distance from page edge in points (default: 20)
+
+  <image.jpg/png>
+      Process a photo of a filled-in tracking sheet.
+      Detects the 4 ArUco corner markers, corrects perspective,
+      then reads the handwritten X marks from the grid.
+
+      Options:
+        -t, --threshold   How dark a mark must be to count as detected.
+                          Range: 0.0–1.0 (default: 0.15)
+                          Lower = more sensitive (catches faint marks)
+                          Higher = stricter (ignores smudges/noise)
+                          Recommended range: 0.10–0.30
+
+EXAMPLES:
+  # Step 1: Generate corner markers to print and attach to your sheet
+  python markers.py generate
+
+  # Step 1 (alternative): Stamp markers directly onto a PDF template
+  python markers.py stamp my_template.pdf
+  python markers.py stamp my_template.pdf --marker-size 80 --pdf-margin 30
+
+  # Step 2: After filling in the sheet, photograph it and process
+  python markers.py photo.jpg
+  python markers.py photo.jpg --threshold 0.20
+
+OUTPUT FILES (after processing an image):
+  baby_log_results.csv          Parsed entries (day, hour, pee, poo, small, big)
+  baby_log_results_summary.txt  Human-readable summary
+  baby_log_results_raw.csv      Raw per-cell detection scores
+  debug_full.jpg                Full grid visualization with all detections
+  corrected_perspective.jpg     Perspective-corrected image
+  debug_exposure_corrected.jpg  Exposure-corrected image
+  debug_markers_detected.jpg    Shows detected ArUco markers
+        """
+    )
+
+    parser.add_argument('command', nargs='?', default=None,
+                        help='Command or image path: "generate", "stamp <file.pdf>", or "<image.jpg>"')
     parser.add_argument('image', nargs='?', default=None,
-                        help='Image path (when using "process" command)')
+                        help='Image or PDF path (used with "stamp" command)')
     parser.add_argument('-t', '--threshold', type=float, default=0.15,
-                        help='Mark detection threshold (0.0-1.0, default: 0.15)')
-    
+                        metavar='FLOAT',
+                        help='Mark detection threshold 0.0–1.0 (default: 0.15). '
+                             'Lower = more sensitive, higher = stricter.')
+    parser.add_argument('--marker-size', type=int, default=60,
+                        metavar='POINTS',
+                        help='Marker size in PDF points for "stamp" command (default: 60, 72pt = 1 inch)')
+    parser.add_argument('--pdf-margin', type=int, default=20,
+                        metavar='POINTS',
+                        help='Margin from page edge in PDF points for "stamp" command (default: 20)')
+
     args = parser.parse_args()
-    
+
+    if args.command is None:
+        parser.print_help()
+        sys.exit(1)
+
     if args.command == 'generate':
         size = 80
         print(f"Generating markers with size {size}x{size} pixels...")
         generate_markers(size=size, with_border=True)
         sys.exit(0)
 
-    if args.command is None:
-        print("Usage:")
-        print("  Generate markers: python markers.py generate")
-        print("  Process image:    python markers.py image.jpg [-t 0.20]")
-        print("  Process image:    python markers.py process image.jpg [-t 0.20]")
-        print("\nOptions:")
-        print("  -t, --threshold   Mark detection threshold (default: 0.15)")
-        print("                    Lower = more sensitive, Higher = stricter")
-        print("                    Try values between 0.10 and 0.30")
-        sys.exit(1)
+    if args.command == 'stamp':
+        if args.image is None:
+            parser.error('"stamp" requires a PDF file path, e.g.: python markers.py stamp my_sheet.pdf')
+        if not args.image.lower().endswith('.pdf'):
+            parser.error(f'"{args.image}" does not look like a PDF file.')
+        print("=" * 60)
+        print("BABY LOG - Stamping ArUco markers onto PDF")
+        print("=" * 60)
+        print(f"Input PDF:   {args.image}")
+        print(f"Marker size: {args.marker_size} pt  ({args.marker_size/72:.2f} inch)")
+        print(f"Margin:      {args.pdf_margin} pt")
+        add_markers_to_pdf(args.image, marker_size=args.marker_size, margin=args.pdf_margin)
+        sys.exit(0)
+
+    # If the bare argument is a PDF path, treat it as "stamp"
+    if args.command.lower().endswith('.pdf'):
+        print("=" * 60)
+        print("BABY LOG - Stamping ArUco markers onto PDF")
+        print("=" * 60)
+        print(f"Input PDF:   {args.command}")
+        print(f"Marker size: {args.marker_size} pt  ({args.marker_size/72:.2f} inch)")
+        print(f"Margin:      {args.pdf_margin} pt")
+        add_markers_to_pdf(args.command, marker_size=args.marker_size, margin=args.pdf_margin)
+        sys.exit(0)
 
     if args.command == 'process':
         if args.image is None:
-            print("Please specify image file")
-            sys.exit(1)
+            parser.error('"process" requires an image path, e.g.: python markers.py process photo.jpg')
         image_path = args.image
     else:
         image_path = args.command
